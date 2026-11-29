@@ -1,1 +1,2 @@
 reportlab>=4.0,<5
+pypdf>=4.0,<6

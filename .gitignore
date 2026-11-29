@@ -1,4 +1,6 @@
 /input/*.csv
+/input/*.pdf
+
 /output/*.pdf
 
 /.venv
