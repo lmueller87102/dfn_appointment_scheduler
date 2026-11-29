@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
@@ -12,6 +13,8 @@ from datetime import date, datetime
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4, landscape
@@ -24,6 +27,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 INPUT_DIR = ROOT_DIR / "input"
 OUTPUT_FILE = ROOT_DIR / "output" / "terminuebersicht.pdf"
 REQUIRED_COLUMNS = {"Startdatum", "Von", "Name", "E-Mail", "Status"}
+EMAIL_PATTERN = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
+EMAIL_ID_PATTERN = re.compile(
+    rf"({EMAIL_PATTERN.pattern})\s+P(\d+)\b",
+    re.IGNORECASE,
+)
 
 
 def ensure_directories() -> None:
@@ -88,6 +96,46 @@ def find_csv(input_dir: Path, input_filename: str | None = None) -> Path:
     return csv_files[0]
 
 
+def find_previous_pdf(input_dir: Path) -> Path:
+    pdf_files = list(input_dir.glob("*.pdf"))
+    if not pdf_files:
+        raise ValueError(f"Im Ordner {input_dir} wurde keine PDF-Datei gefunden.")
+    return max(pdf_files, key=lambda path: (path.stat().st_mtime_ns, path.name))
+
+
+def load_previous_ids(pdf_path: Path) -> dict[str, str]:
+    try:
+        reader = PdfReader(str(pdf_path))
+        if reader.is_encrypted:
+            raise ValueError(f"Das vorherige PDF ist verschlüsselt: {pdf_path}")
+        page_text = [page.extract_text() or "" for page in reader.pages]
+    except PdfReadError as exc:
+        raise ValueError(f"Vorheriges PDF kann nicht gelesen werden: {pdf_path}") from exc
+
+    text = "\n".join(page_text)
+    if "Personen-ID" not in text or "E-mail" not in text:
+        raise ValueError(f"Im PDF fehlen die erwarteten Personen-ID- und E-Mail-Spalten: {pdf_path}")
+
+    previous_ids: dict[str, str] = {}
+    emails_by_id: dict[str, str] = {}
+    for match in EMAIL_ID_PATTERN.finditer(text):
+        email = match.group(1).casefold()
+        numeric_id = int(match.group(2))
+        if numeric_id < 1:
+            raise ValueError(f"Ungültige Personen-ID im PDF für {email}.")
+        participant_id = f"P{numeric_id:03d}"
+        if email in previous_ids and previous_ids[email] != participant_id:
+            raise ValueError(f"Mehrere Personen-IDs für {email} im PDF gefunden.")
+        if participant_id in emails_by_id and emails_by_id[participant_id] != email:
+            raise ValueError(f"Personen-ID {participant_id} ist mehreren E-Mail-Adressen zugeordnet.")
+        previous_ids[email] = participant_id
+        emails_by_id[participant_id] = email
+
+    if not previous_ids:
+        raise ValueError(f"Im PDF wurden keine Personen-IDs mit E-Mail-Adressen gefunden: {pdf_path}")
+    return previous_ids
+
+
 def load_confirmed_appointments(csv_path: Path) -> list[Appointment]:
     appointments: list[Appointment] = []
     with csv_path.open(encoding="utf-8-sig", newline="") as csv_file:
@@ -140,7 +188,12 @@ def latin_square_scenario(participant_index: int, visit_index: int) -> int:
     return 1 + (participant_index + visit_index) % 2
 
 
-def create_pdf(appointments: list[Appointment], target_visits: int, output_file: Path) -> None:
+def create_pdf(
+    appointments: list[Appointment],
+    target_visits: int,
+    output_file: Path,
+    previous_ids: dict[str, str] | None = None,
+) -> Path:
     participants: dict[str, list[Appointment]] = defaultdict(list)
     for appointment in appointments:
         participants[appointment.email.casefold()].append(appointment)
@@ -153,12 +206,24 @@ def create_pdf(appointments: list[Appointment], target_visits: int, output_file:
         ),
     )
 
+    previous_ids = previous_ids or {}
+    next_id = max(
+        (int(participant_id[1:]) for participant_id in previous_ids.values()),
+        default=0,
+    ) + 1
+    participant_ids: dict[str, str] = {}
+    for email_key, _ in ordered_participants:
+        if email_key in previous_ids:
+            participant_ids[email_key] = previous_ids[email_key]
+        else:
+            participant_ids[email_key] = f"P{next_id:03d}"
+            next_id += 1
+
     appointments_by_date: dict[date, list[tuple[Appointment, int, str]]] = defaultdict(list)
     participant_counts: list[int] = []
-    for participant_index, (email_key, participant_appointments) in enumerate(
-        ordered_participants
-    ):
-        participant_id = f"P{participant_index + 1:03d}"
+    for email_key, participant_appointments in ordered_participants:
+        participant_id = participant_ids[email_key]
+        participant_index = int(participant_id[1:]) - 1
         ordered_appointments = sorted(
             participant_appointments, key=lambda appointment: (appointment.date, appointment.time)
         )
@@ -259,6 +324,7 @@ def create_pdf(appointments: list[Appointment], target_visits: int, output_file:
         title="Übersicht der Messtermine",
     )
     document.build(story)
+    return file_path
 
 
 def main() -> int:
@@ -281,6 +347,11 @@ def main() -> int:
         metavar="FILENAME",
         help="Dateiname der CSV-Datei im input-Ordner (ohne Pfadangabe)",
     )
+    parser.add_argument(
+        "--keep-prev-ids",
+        action="store_true",
+        help="Personen-IDs aus dem zuletzt geänderten PDF im input-Ordner übernehmen",
+    )
 
     args = parser.parse_args()
 
@@ -288,12 +359,15 @@ def main() -> int:
         ensure_directories()
         csv_path = find_csv(INPUT_DIR, args.filename)
         appointments = load_confirmed_appointments(csv_path)
-        create_pdf(appointments, args.n, OUTPUT_FILE)
+        previous_ids = (
+            load_previous_ids(find_previous_pdf(INPUT_DIR)) if args.keep_prev_ids else None
+        )
+        generated_file = create_pdf(appointments, args.n, OUTPUT_FILE, previous_ids)
     except (OSError, UnicodeDecodeError, csv.Error, ValueError) as exc:
         print(f"Fehler: {exc}", file=sys.stderr)
         return 1
 
-    print(f"PDF erstellt: {OUTPUT_FILE}")
+    print(f"PDF erstellt: {generated_file}")
     return 0
 
 
